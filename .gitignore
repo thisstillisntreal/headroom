@@ -7,6 +7,16 @@ homes/
 config.json
 usage-private.json
 secrets.json
+secrets/
+**/secrets/
 *.env
 .env
 .env.*
+cookies.json
+*.cookies
+*.cookie
+# Usage Loops live snapshots are written on server3, not committed
+usage-claude.json
+usage-chatgpt.json
+usage-grok.json
+usage-cursor.json

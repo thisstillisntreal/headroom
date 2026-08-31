@@ -1,0 +1,8 @@
+# Usage Loops — server3 cookie collector
+# Install: sudo cp usage-loops/crontab.example /etc/cron.d/usage-loops
+#          sudo chmod 644 /etc/cron.d/usage-loops
+# Logs go to /var/log, never the web root.
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+*/15 * * * * root USAGE_LOOPS_SECRETS=/opt/usage-loops/secrets USAGE_LOOPS_OUT=/var/www/monitor.profuctions.com/usage-loops USAGE_LOOPS_MACHINE="server3 cron" /usr/bin/python3 /opt/usage-loops/collect.py >> /var/log/usage-loops.log 2>&1
