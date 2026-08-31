@@ -4,6 +4,26 @@
 providers *without spending a single token* — that rotates you to the next
 account with headroom the moment one hits a limit.**
 
+## Usage Loops (server3 cron collector)
+
+A **dumb, cookie-based collector** a Linux cron can run **without any AI
+credits**. It is a parallel path. It does **not** replace Mac
+`headroom serve`, account rotation, or the local dashboard.
+
+- Code + page: [`usage-loops/`](usage-loops/)
+- Install on **server3** (104.237.5.134), cadence **`*/15`**, logs to
+  `/var/log/usage-loops.log` (not the web root)
+- Secrets: `/opt/usage-loops/secrets/` (`chmod 600`) — never `/var/www`,
+  never git. How to refresh: **[docs/REFRESH-COOKIES.md](docs/REFRESH-COOKIES.md)**
+  (manual steps + a paste-ready AI prompt)
+- Public board: https://monitor.profuctions.com/usage-loops/
+- SuperGrok Heavy is the grok.com Settings Usage / billing **weekly**
+  pool. Do **not** treat hub-pulse / agent-hub last-seen as SuperGrok.
+  Grok Bot weekly is Cursor `get-sand-usage-status`, on the Cursor Ultra card.
+
+The original Mac product (`headroom serve`, rotate, handoff) is unchanged
+below.
+
 The heart of headroom is a **live web dashboard you run locally**. Run
 `headroom serve`, open `http://127.0.0.1:8377`, and every account's capacity
 windows are on one page, updating in real time. It's an ordinary local web
