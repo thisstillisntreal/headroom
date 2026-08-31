@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>AI Usage Loops — Profuctions</title>
+<style>
+  :root{
+    --paper:#F4F3EE;--card:#FCFBF8;--ink:#152220;--ink-2:#3B4744;--muted:#7B857F;
+    --rule:#E2DFD6;--accent:#12574F;--accent-2:#1C7A6E;--accent-soft:#E2EDE9;
+    --ok:#2E7A57;--warn:#B07C1F;--crit:#B03A2E;
+    --sans:ui-sans-serif,-apple-system,"Segoe UI","Helvetica Neue",Arial,sans-serif;
+    --mono:ui-monospace,"SF Mono","Cascadia Code",Menlo,Consolas,monospace;}
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--sans);line-height:1.55}
+  .wrap{max-width:900px;margin:0 auto;padding:clamp(28px,5vw,56px) clamp(16px,4vw,32px) 80px}
+  .eyebrow{font-family:var(--mono);font-size:11.5px;letter-spacing:.18em;text-transform:uppercase;
+    color:var(--accent);font-weight:600}
+  h1{font-size:clamp(28px,5vw,40px);letter-spacing:-.02em;margin:.3em 0 .2em;font-weight:700}
+  .lead{color:var(--muted);font-size:15px;max-width:62ch}
+  a.back{font-family:var(--mono);font-size:12px;color:var(--accent);text-decoration:none;font-weight:600}
+  .provider{background:var(--card);border:1px solid var(--rule);border-radius:14px;
+    padding:24px 26px;margin-top:22px}
+  .phead{display:flex;align-items:baseline;justify-content:space-between;flex-wrap:wrap;gap:8px;
+    border-bottom:1px solid var(--rule);padding-bottom:14px;margin-bottom:6px}
+  .pname{font-size:20px;font-weight:700;letter-spacing:-.01em}
+  .pname .glyph{display:inline-flex;width:30px;height:30px;border-radius:8px;background:var(--accent-soft);
+    color:var(--accent);align-items:center;justify-content:center;font-size:15px;font-family:var(--mono);
+    font-weight:700;margin-right:10px;vertical-align:-7px}
+  .plan{font-family:var(--mono);font-size:12px;color:var(--ink-2)}
+  .plan b{color:var(--ink)}
+  .subline{font-family:var(--mono);font-size:11.5px;color:var(--muted);margin:10px 0 4px}
+  .subline .renew{color:var(--accent);font-weight:600}
+  .limit{margin-top:18px}
+  .lrow{display:flex;justify-content:space-between;align-items:baseline;gap:10px;flex-wrap:wrap}
+  .llabel{font-size:14px;font-weight:600;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .clock{font-family:var(--mono);font-size:10px;letter-spacing:.08em;text-transform:uppercase;
+    color:var(--accent);background:var(--accent-soft);border-radius:999px;
+    padding:2px 8px;font-weight:700;line-height:1.6}
+  .lpct{font-family:var(--mono);font-size:13px}
+  .lpct b{font-size:15px}
+  .track{height:10px;border-radius:999px;background:#E9E7DE;margin:7px 0 5px;overflow:hidden}
+  .fill{height:100%;border-radius:999px;background:var(--ok);transition:width .6s ease}
+  .fill.warn{background:var(--warn)} .fill.crit{background:var(--crit)}
+  .lreset{font-family:var(--mono);font-size:11.5px;color:var(--muted)}
+  .lreset b{color:var(--ink-2)}
+  .stale{font-family:var(--mono);font-size:11px;color:var(--crit);margin-top:12px}
+  .fresh{font-family:var(--mono);font-size:11px;color:var(--muted);margin-top:12px}
+  .pending{opacity:.65}
+  .pending .pbody{font-family:var(--mono);font-size:12.5px;color:var(--muted);padding:14px 0 4px}
+  footer{margin-top:44px;font-family:var(--mono);font-size:12px;color:var(--muted);line-height:1.7}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <a class="back" href="/">← Monitoring &amp; Tools</a>
+  <div class="eyebrow" style="margin-top:18px">Profuctions · Internal</div>
+  <h1>AI Usage Loops</h1>
+  <p class="lead">Account-wide rate limits across every AI subscription — % used, % left, and live countdowns
+  to each reset. Each bar is badged by clock (5-hour / weekly / monthly) so they are not the same timer.
+  Data is pulled from each provider's own account feed by the server3 cron, so it's true no matter which
+  machine the usage came from.</p>
+
+  <div id="providers"></div>
+
+  <footer>Snapshots written by server3 cron (usage-&lt;provider&gt;.json, */15) · countdowns tick live ·
+  page refetches every 5 min · STALE if a snapshot is older than 45 min</footer>
+</div>
+<script>
+const PROVIDERS = [
+  {id:"claude",  name:"Claude",  glyph:"C"},
+  {id:"chatgpt", name:"ChatGPT", glyph:"G"},
+  {id:"grok",    name:"Grok",    glyph:"X"},
+  {id:"cursor",  name:"Cursor Ultra", glyph:"I"},
+];
+// Cron is */15. Six hours was too loose — three missed cycles is enough.
+const STALE_MS = 45 * 60 * 1000;
+const $ = (h)=>{const d=document.createElement("div");d.innerHTML=h.trim();return d.firstChild;};
+const esc = (s)=>String(s??"").replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+let data = {};
+
+function cd(iso){
+  if(!iso) return null;
+  const secs = Math.max(0, (new Date(iso) - Date.now())/1000|0);
+  const d=secs/86400|0, h=secs%86400/3600|0, m=secs%3600/60|0, s=secs%60|0;
+  if(d) return `${d}d ${h}h ${m}m`;
+  if(h) return `${h}h ${m}m ${s}s`;
+  return `${m}m ${s}s`;
+}
+function localAt(iso){
+  if(!iso) return "";
+  return new Date(iso).toLocaleString([],{weekday:"short",month:"short",day:"numeric",hour:"numeric",minute:"2-digit"});
+}
+function sevClass(p){ return p>=85?"crit":p>=60?"warn":""; }
+function ago(iso){
+  const m = Math.max(0,(Date.now()-new Date(iso))/60000|0);
+  if(m<1) return "just now";
+  if(m<60) return m+"m ago";
+  const h=m/60|0; if(h<48) return h+"h "+(m%60)+"m ago";
+  return (h/24|0)+"d ago";
+}
+function clockOf(lim){
+  if(lim && lim.clock) return String(lim.clock);
+  const id = String(lim && lim.id || "").toLowerCase();
+  const lab = String(lim && lim.label || "").toLowerCase();
+  const hay = id + " " + lab;
+  if(id === "cursor_models" || id === "other_models") return "monthly";
+  if(/5-?h|session|five.hour|five-hour/.test(hay)) return "5-hour";
+  if(/month/.test(hay)) return "monthly";
+  if(/week|fable|build|imagine|\bchat\b|automation|grok_bot/.test(hay)) return "weekly";
+  return "";
+}
+
+function render(){
+  const root = document.getElementById("providers");
+  root.innerHTML = "";
+  for(const p of PROVIDERS){
+    const snap = data[p.id];
+    if(!snap){
+      root.appendChild($(`<div class="provider pending">
+        <div class="phead"><span class="pname"><span class="glyph">${p.glyph}</span>${p.name}</span>
+        <span class="plan">not reporting yet</span></div>
+        <div class="pbody">No snapshot published. Waiting on usage-${p.id}.json.</div></div>`));
+      continue;
+    }
+    const sub = snap.subscription||{};
+    const cost = sub.cost_monthly_usd ? `$${sub.cost_monthly_usd}/mo · $${(sub.cost_yearly_usd||sub.cost_monthly_usd*12).toLocaleString()}/yr` : "";
+    const renew = sub.next_renewal_at ? `renews <span class="renew" data-cd="${esc(sub.next_renewal_at)}">${cd(sub.next_renewal_at)}</span> · ${localAt(sub.next_renewal_at)}` : "";
+    const subbed = sub.subscribed_at ? `subscribed ${new Date(sub.subscribed_at).toLocaleDateString([],{month:"short",day:"numeric",year:"numeric"})}` : "";
+    const fetched = snap.fetched_at;
+    const ageMs = fetched ? (Date.now()-new Date(fetched)) : STALE_MS + 1;
+    const stale = !fetched || ageMs > STALE_MS;
+    let html = `<div class="provider" id="card-${esc(p.id)}">
+      <div class="phead">
+        <span class="pname"><span class="glyph">${p.glyph}</span>${p.name}</span>
+        <span class="plan"><b>${esc(sub.plan_name||snap.plan||"")}</b>${cost?" · "+cost:""}${sub.status?" · "+esc(sub.status):""}</span>
+      </div>
+      <div class="subline">${renew}${renew&&subbed?" · ":""}${subbed}</div>`;
+    for(const lim of snap.limits||[]){
+      if(lim.kind === "pulse"){
+        html += `<div class="limit">
+          <div class="lrow"><span class="llabel">${esc(lim.label)}</span></div>
+          <div class="lreset">${esc(lim.detail||"")}</div>
+        </div>`;
+        continue;
+      }
+      const pct = Math.round(Number(lim.used_percent));
+      const left = Number.isFinite(pct) ? (100 - pct) : null;
+      const clock = clockOf(lim);
+      const badge = clock ? `<span class="clock">${esc(clock)}</span>` : "";
+      html += `<div class="limit">
+        <div class="lrow"><span class="llabel">${esc(lim.label)}${badge}</span>
+          <span class="lpct">${Number.isFinite(pct)?pct+"% used":"—"}${left===null?"":" · <b>"+left+"% left</b>"}</span></div>
+        <div class="track"><div class="fill ${sevClass(pct||0)}" style="width:${Number.isFinite(pct)?pct:0}%"></div></div>`;
+      if(lim.resets_at){
+        html += `<div class="lreset">resets in <b data-cd="${esc(lim.resets_at)}">${cd(lim.resets_at)||"?"}</b> · ${localAt(lim.resets_at)}</div>`;
+      }
+      html += `</div>`;
+    }
+    html += `<div class="${stale?"stale":"fresh"}">snapshot ${fetched?ago(fetched):"unknown"}${snap.machine?" · from "+esc(snap.machine):""}${stale?" — STALE (older than 45 min; re-export that provider's cookies)":""}</div></div>`;
+    root.appendChild($(html));
+  }
+}
+
+async function load(){
+  for(const p of PROVIDERS){
+    try{
+      const r = await fetch(`usage-${p.id}.json?t=${Date.now()}`,{cache:"no-store"});
+      if(r.ok) data[p.id] = await r.json();
+    }catch(e){}
+  }
+  render();
+}
+
+setInterval(()=>{
+  document.querySelectorAll("[data-cd]").forEach(el=>{
+    const v = cd(el.getAttribute("data-cd"));
+    if(v) el.textContent = v;
+  });
+},1000);
+setInterval(load, 5*60*1000);
+load();
+</script>
+</body>
+</html>
