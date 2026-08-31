@@ -138,11 +138,8 @@ function render(){
       </div>
       <div class="subline">${renew}${renew&&subbed?" · ":""}${subbed}</div>`;
     for(const lim of snap.limits||[]){
-      if(lim.kind === "pulse"){
-        html += `<div class="limit">
-          <div class="lrow"><span class="llabel">${esc(lim.label)}</span></div>
-          <div class="lreset">${esc(lim.detail||"")}</div>
-        </div>`;
+      // Hub-pulse / last-seen is not a SuperGrok clock. Skip it.
+      if(lim.kind === "pulse" || lim.id === "hub_pulse" || lim.id === "pulse"){
         continue;
       }
       const pct = Math.round(Number(lim.used_percent));

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "usage-loops"))
@@ -140,7 +141,7 @@ class GrokParseTest(unittest.TestCase):
         self.assertEqual([r["id"] for r in rows[1:]],
                          ["build", "imagine", "chat", "automations"])
         self.assertEqual(rows[1]["used_percent"], 72)
-        self.assertIn("weekly", rows[1]["label"].lower())
+        self.assertIn("week", rows[1]["label"].lower())
         self.assertEqual(sub["plan_name"], "SuperGrok Heavy")
 
     def test_refuses_monthly_units_without_credits_percent(self):
@@ -153,6 +154,31 @@ class GrokParseTest(unittest.TestCase):
                     "billingPeriodEnd": "2026-09-18T15:17:43Z",
                 }
             })
+
+    def test_billing_end_is_subscription_not_weekly_reset(self):
+        rows, sub = loops.parse_grok_credits({
+            "config": {
+                "creditUsagePercent": 100.0,
+                "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                    "end": "2026-08-31T23:15:00+00:00",
+                },
+                "billingPeriodEnd": "2026-09-18T15:17:43Z",
+            }
+        })
+        self.assertTrue(rows[0]["resets_at"].startswith("2026-08-31T23:15:00"))
+        self.assertTrue(sub["next_renewal_at"].startswith("2026-09-18T15:17:43"))
+        self.assertNotEqual(rows[0]["resets_at"][:16], sub["next_renewal_at"][:16])
+
+    def test_billing_end_alone_does_not_become_weekly_reset(self):
+        rows, sub = loops.parse_grok_credits({
+            "config": {
+                "creditUsagePercent": 40,
+                "billingPeriodEnd": "2026-09-18T15:17:43Z",
+            }
+        })
+        self.assertIsNone(rows[0]["resets_at"])
+        self.assertTrue(sub["next_renewal_at"].startswith("2026-09-18"))
 
     def test_product_enum_names(self):
         rows, _ = loops.parse_grok_credits({
@@ -183,7 +209,7 @@ class CursorParseTest(unittest.TestCase):
         self.assertEqual(rows[0]["used_percent"], 2)
         self.assertEqual(rows[1]["id"], "other_models")
         self.assertEqual(rows[1]["used_percent"], 1)
-        self.assertIn("monthly", rows[0]["label"].lower())
+        self.assertEqual(rows[1]["clock"], "monthly")
         self.assertTrue(extra["next_renewal_at"].startswith("2026-09-13"))
 
     def test_sand_rounds_like_the_dashboard(self):
@@ -216,6 +242,74 @@ class CursorParseTest(unittest.TestCase):
         })
         self.assertEqual(sub["plan_name"], "Ultra")
         self.assertEqual(sub["cost_monthly_usd"], 200)
+
+    def _cursor_store(self):
+        store = loops.CookieStore()
+        store.add("WorkosCursorSessionToken", "user::jwt", "cursor.com")
+        return store
+
+    def test_collect_cursor_includes_sand_weekly(self):
+        def fake_http(url, store, **_kwargs):
+            if "get-plan-info" in url or "GetPlanInfo" in url:
+                return {"planInfo": {"planName": "Ultra"}}
+            if "get-current-period-usage" in url or "GetCurrentPeriodUsage" in url:
+                return {
+                    "billingCycleEnd": "2026-09-13T14:47:45+00:00",
+                    "planUsage": {"autoPercentUsed": 2.2, "apiPercentUsed": 0.8},
+                }
+            if "get-sand-usage-status" in url or "GetSandUsageStatus" in url:
+                return {
+                    "usagePercent": 58.648811,
+                    "resetsAt": "2026-09-03T15:22:41.319Z",
+                    "hasNonZeroIncludedLimit": True,
+                }
+            raise loops.CollectError("unexpected " + url)
+
+        with mock.patch.object(loops, "http_json", side_effect=fake_http):
+            snap = loops.collect_cursor(self._cursor_store(), "server3 cron")
+        ids = [row["id"] for row in snap["limits"]]
+        self.assertEqual(ids, ["cursor_models", "other_models", "grok_bot_weekly"])
+        self.assertEqual(snap["limits"][2]["used_percent"], 59)
+        self.assertEqual(snap["limits"][2]["clock"], "weekly")
+        self.assertEqual(snap["machine"], "server3 cron")
+
+    def test_collect_cursor_sand_http_failure_is_fail_closed(self):
+        def fake_http(url, store, **_kwargs):
+            if "get-plan-info" in url or "GetPlanInfo" in url:
+                return {"planInfo": {"planName": "Ultra"}}
+            if "get-current-period-usage" in url or "GetCurrentPeriodUsage" in url:
+                return {
+                    "billingCycleEnd": "2026-09-13T14:47:45+00:00",
+                    "planUsage": {"autoPercentUsed": 2, "apiPercentUsed": 1},
+                }
+            if "sand" in url.lower() or "Sand" in url:
+                raise loops.CollectError("HTTP 401")
+            raise loops.CollectError("unexpected " + url)
+
+        with mock.patch.object(loops, "http_json", side_effect=fake_http):
+            with self.assertRaises(loops.CollectError) as ctx:
+                loops.collect_cursor(self._cursor_store(), "server3 cron")
+        self.assertIn("Grok Bot weekly", str(ctx.exception))
+
+    def test_collect_cursor_sand_no_allowance_ok(self):
+        def fake_http(url, store, **_kwargs):
+            if "get-plan-info" in url or "GetPlanInfo" in url:
+                return {"planInfo": {"planName": "Ultra"}}
+            if "get-current-period-usage" in url or "GetCurrentPeriodUsage" in url:
+                return {
+                    "billingCycleEnd": "2026-09-13T14:47:45+00:00",
+                    "planUsage": {"autoPercentUsed": 2, "apiPercentUsed": 1},
+                }
+            if "sand" in url.lower() or "Sand" in url:
+                return {"hasNonZeroIncludedLimit": False, "usagePercent": 10}
+            raise loops.CollectError("unexpected " + url)
+
+        with mock.patch.object(loops, "http_json", side_effect=fake_http):
+            snap = loops.collect_cursor(self._cursor_store(), "server3 cron")
+        self.assertEqual(
+            [row["id"] for row in snap["limits"]],
+            ["cursor_models", "other_models"],
+        )
 
 
 class FailClosedWriteTest(unittest.TestCase):
@@ -288,10 +382,15 @@ class CookieIngestTest(unittest.TestCase):
             "grok": {"sso": "sso-value", "token": "oidc-jwt"},
         }
         for provider in stores:
-            loops.ingest_blob(stores[provider], blob)
+            loops.ingest_blob(stores[provider], blob, provider=provider)
         self.assertTrue(stores["claude"].get("sessionKey", "claude.ai"))
         self.assertTrue(stores["cursor"].get("WorkosCursorSessionToken", "cursor.com"))
         self.assertEqual(stores["grok"].tokens.get("token"), "oidc-jwt")
+        self.assertIsNone(stores["claude"].tokens.get("token"))
+        self.assertIsNone(stores["cursor"].tokens.get("token"))
+        self.assertFalse(stores["claude"].get("sso", "grok.com"))
+        self.assertIsNone(loops.bearer_for_host(stores["grok"], "claude.ai"))
+        self.assertEqual(loops.bearer_for_host(stores["grok"], "grok.com"), "oidc-jwt")
 
     def test_load_secrets_from_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -303,6 +402,37 @@ class CookieIngestTest(unittest.TestCase):
                 }, handle)
             stores = loops.load_secrets(tmp)
             self.assertIn("sessionKey", stores["claude"].names_for("claude.ai"))
+            self.assertNotIn("sessionKey", stores["grok"].names_for("claude.ai"))
+            self.assertFalse(stores["chatgpt"].tokens)
+
+    def test_unified_file_does_not_leak_grok_token_to_other_stores(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "cookies.json"), "w") as handle:
+                json.dump({
+                    "claude.ai": [
+                        {"name": "sessionKey", "value": "sk", "domain": ".claude.ai"}
+                    ],
+                    "grok": {"sso": "sso-value", "token": "oidc-jwt-must-not-leak"},
+                    "chatgpt.com": [
+                        {"name": "__Secure-next-auth.session-token",
+                         "value": "cg", "domain": ".chatgpt.com"}
+                    ],
+                    "cursor.com": [
+                        {"name": "WorkosCursorSessionToken",
+                         "value": "user::jwt", "domain": ".cursor.com"}
+                    ],
+                }, handle)
+            stores = loops.load_secrets(tmp)
+            self.assertEqual(stores["grok"].tokens.get("token"), "oidc-jwt-must-not-leak")
+            self.assertIsNone(stores["claude"].tokens.get("token"))
+            self.assertIsNone(stores["chatgpt"].tokens.get("token"))
+            self.assertIsNone(stores["cursor"].tokens.get("token"))
+            self.assertIsNone(loops.bearer_for_host(stores["claude"], "claude.ai"))
+            self.assertIsNone(loops.bearer_for_host(stores["cursor"], "cursor.com"))
+            self.assertEqual(
+                loops.bearer_for_host(stores["grok"], "cli-chat-proxy.grok.com"),
+                "oidc-jwt-must-not-leak",
+            )
 
 
 class SnapshotContractTest(unittest.TestCase):
@@ -345,6 +475,11 @@ class PageContractTest(unittest.TestCase):
         self.assertNotIn("6*3600*1000", html)
         self.assertIn("--paper", html)
         self.assertIn("Cursor Ultra", html)
+        self.assertIn("% left", html)
+        self.assertIn("hub-pulse", html.lower())
+        # Hub-pulse must be skipped, never rendered as SuperGrok.
+        self.assertIn('lim.kind === "pulse"', html)
+        self.assertIn("continue", html)
 
 
 class DryRunTest(unittest.TestCase):

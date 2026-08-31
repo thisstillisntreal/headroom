@@ -11,7 +11,7 @@ Live board: https://monitor.profuctions.com/usage-loops/
 |---|---|---|
 | `usage-claude.json` | Claude Max 5x | 5-hour session, weekly all-models, weekly Fable |
 | `usage-chatgpt.json` | ChatGPT Plus | 5-hour + weekly (Codex/Work shared) |
-| `usage-grok.json` | SuperGrok Heavy | weekly compute pool + Build/Imagine/Chat/Automations |
+| `usage-grok.json` | SuperGrok Heavy | weekly compute pool + Build/Imagine/Chat/Automations (not hub-pulse) |
 | `usage-cursor.json` | Cursor Ultra | monthly Cursor Models / Other Models + **Grok Bot weekly** |
 
 Grok Bot weekly comes from Cursor `get-sand-usage-status`, not grok.com.

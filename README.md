@@ -4,11 +4,11 @@
 providers *without spending a single token* — that rotates you to the next
 account with headroom the moment one hits a limit.**
 
-## This branch: Usage Loops server collector
+## Usage Loops (server3 cron collector)
 
-This branch adds a **dumb, cookie-based collector** a Linux cron can run
-**without any AI credits**. It is a parallel path. It does **not** replace
-Mac `headroom serve`, account rotation, or the local dashboard.
+A **dumb, cookie-based collector** a Linux cron can run **without any AI
+credits**. It is a parallel path. It does **not** replace Mac
+`headroom serve`, account rotation, or the local dashboard.
 
 - Code + page: [`usage-loops/`](usage-loops/)
 - Install on **server3** (104.237.5.134), cadence **`*/15`**, logs to

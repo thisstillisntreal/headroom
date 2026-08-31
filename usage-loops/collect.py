@@ -55,6 +55,32 @@ PROVIDER_HOSTS = {
     "cursor": ("cursor.com", "www.cursor.com", "api2.cursor.sh", "cursor.sh"),
 }
 
+# Unified cookies.json keys that belong to one provider. Other providers'
+# sections must not land in this store (a grok OIDC JWT must never become
+# a Bearer on claude.ai / chatgpt.com / cursor.com).
+PROVIDER_SECTIONS = {
+    "claude": ("claude.ai", "www.claude.ai", "claude"),
+    "chatgpt": ("chatgpt.com", "chat.openai.com", "chatgpt", "openai"),
+    "grok": ("grok.com", "accounts.x.ai", "grok", "xai"),
+    "cursor": ("cursor.com", "www.cursor.com", "api2.cursor.sh", "cursor"),
+}
+
+PROVIDER_DEFAULT_DOMAIN = {
+    "claude": "claude.ai",
+    "chatgpt": "chatgpt.com",
+    "grok": "grok.com",
+    "cursor": "cursor.com",
+}
+
+# Token slot names that may be sent as Authorization, and only to that
+# provider's hosts.
+PROVIDER_BEARER_KEYS = {
+    "claude": (),
+    "chatgpt": ("access_token", "chatgpt_access_token", "session_token"),
+    "grok": ("token", "grok_token", "bearer"),
+    "cursor": (),
+}
+
 
 class CollectError(Exception):
     """A provider read failed. Do not invent usage."""
@@ -334,7 +360,20 @@ def ingest_netscape(store: CookieStore, text: str) -> None:
         store.add(name, value, domain)
 
 
-def ingest_blob(store: CookieStore, blob: Any, default_domain: str = "") -> None:
+KNOWN_HOST_KEYS = {
+    "claude.ai": "claude.ai", "www.claude.ai": "claude.ai",
+    "chatgpt.com": "chatgpt.com", "chat.openai.com": "chatgpt.com",
+    "grok.com": "grok.com", "accounts.x.ai": "grok.com",
+    "cursor.com": "cursor.com", "www.cursor.com": "cursor.com",
+    "api2.cursor.sh": "cursor.com",
+    "claude": "claude.ai", "chatgpt": "chatgpt.com",
+    "openai": "chatgpt.com", "grok": "grok.com", "xai": "grok.com",
+    "cursor": "cursor.com",
+}
+
+
+def ingest_blob(store: CookieStore, blob: Any, default_domain: str = "",
+                provider: Optional[str] = None) -> None:
     if isinstance(blob, list):
         ingest_cookie_list(store, blob, default_domain)
         return
@@ -350,26 +389,43 @@ def ingest_blob(store: CookieStore, blob: Any, default_domain: str = "") -> None
     if not isinstance(blob, dict):
         return
     # Unified file: {"claude.ai": [...], "chatgpt.com": {...}, "claude": {...}}
-    known_hosts = {
-        "claude.ai": "claude.ai", "www.claude.ai": "claude.ai",
-        "chatgpt.com": "chatgpt.com", "chat.openai.com": "chatgpt.com",
-        "grok.com": "grok.com", "accounts.x.ai": "grok.com",
-        "cursor.com": "cursor.com", "www.cursor.com": "cursor.com",
-        "api2.cursor.sh": "cursor.com",
-        "claude": "claude.ai", "chatgpt": "chatgpt.com",
-        "openai": "chatgpt.com", "grok": "grok.com", "xai": "grok.com",
-        "cursor": "cursor.com",
-    }
+    # When `provider` is set, only that provider's sections are ingested.
+    allowed = set(PROVIDER_SECTIONS[provider]) if provider else None
     matched = False
-    for key, domain in known_hosts.items():
-        if key in blob:
-            ingest_blob(store, blob[key], domain)
-            matched = True
+    for key, domain in KNOWN_HOST_KEYS.items():
+        if key not in blob:
+            continue
+        if allowed is not None and key not in allowed:
+            continue
+        ingest_blob(store, blob[key], domain, provider=provider)
+        matched = True
     if matched:
-        # still pick up top-level tokens
-        ingest_mapping(store, blob, default_domain)
+        if provider:
+            ingest_mapping_scoped(store, blob, provider, default_domain)
+        else:
+            ingest_mapping(store, blob, default_domain)
         return
     ingest_mapping(store, blob, default_domain)
+
+
+def ingest_mapping_scoped(store: CookieStore, mapping: Dict[str, Any],
+                          provider: str, default_domain: str) -> None:
+    """Top-level tokens from a unified file: only this provider's slots."""
+    if not isinstance(mapping, dict):
+        return
+    for token_key in PROVIDER_BEARER_KEYS.get(provider, ()):
+        value = mapping.get(token_key)
+        if isinstance(value, str) and value.strip():
+            store.set_token(token_key, value.strip())
+    if provider == "cursor":
+        value = mapping.get("WorkosCursorSessionToken")
+        if isinstance(value, str) and value.strip():
+            store.set_token("WorkosCursorSessionToken", value.strip())
+            store.add("WorkosCursorSessionToken", value.strip(), default_domain)
+    if provider == "claude":
+        org = mapping.get("org_id") or mapping.get("organization_id") or mapping.get("lastActiveOrg")
+        if org:
+            store.meta["org_id"] = org
 
 
 def load_secrets(secrets_dir: str) -> Dict[str, CookieStore]:
@@ -411,23 +467,47 @@ def load_secrets(secrets_dir: str) -> Dict[str, CookieStore]:
         except json.JSONDecodeError:
             blob = raw
         if target:
-            domain = {
-                "claude": "claude.ai",
-                "chatgpt": "chatgpt.com",
-                "grok": "grok.com",
-                "cursor": "cursor.com",
-            }[target]
-            ingest_blob(stores[target], blob, domain)
+            ingest_blob(
+                stores[target], blob,
+                PROVIDER_DEFAULT_DOMAIN[target],
+                provider=target,
+            )
         else:
-            # cookies.json / tokens.json — split by domain
+            # cookies.json / tokens.json — each provider gets only its section
             for provider in PROVIDERS:
-                ingest_blob(stores[provider], blob)
+                ingest_blob(
+                    stores[provider], blob,
+                    PROVIDER_DEFAULT_DOMAIN[provider],
+                    provider=provider,
+                )
     return stores
 
 
 # ---------------------------------------------------------------------------
 # HTTP
 # ---------------------------------------------------------------------------
+
+def bearer_for_host(store: CookieStore, host: str) -> Optional[str]:
+    """Authorization only for the host family that owns the token slot."""
+    host = (host or "").lower()
+    if host.endswith("chatgpt.com") or host.endswith("openai.com"):
+        for key in PROVIDER_BEARER_KEYS["chatgpt"]:
+            value = store.tokens.get(key)
+            if value:
+                return value
+        return None
+    if (
+        host.endswith("grok.com")
+        or host.endswith("x.ai")
+        or "grok" in host
+    ):
+        for key in PROVIDER_BEARER_KEYS["grok"]:
+            value = store.tokens.get(key)
+            if value:
+                return value
+        return None
+    return None
+
 
 def http_json(
     url: str,
@@ -450,13 +530,7 @@ def http_json(
     if origin:
         headers["Origin"] = origin
         headers["Referer"] = origin.rstrip("/") + "/"
-    token = (
-        store.tokens.get("access_token")
-        or store.tokens.get("bearer")
-        or store.tokens.get("chatgpt_access_token")
-        or store.tokens.get("token")
-        or store.tokens.get("grok_token")
-    )
+    token = bearer_for_host(store, host)
     if token and "Authorization" not in (extra_headers or {}):
         headers["Authorization"] = "Bearer " + token
     if extra_headers:
@@ -967,13 +1041,13 @@ def collect_chatgpt(store: CookieStore, machine: str) -> Dict[str, Any]:
 
 GROK_PRODUCTS = (
     (("build", "grokbuild", "product_grok_build", "app builder"),
-     "build", "App Builder (weekly share)"),
+     "build", "App Builder (share of week)"),
     (("imagine", "grokimagine", "product_grok_imagine"),
-     "imagine", "Imagine (weekly share)"),
+     "imagine", "Imagine (share of week)"),
     (("chat", "grokchat", "product_grok_chat"),
-     "chat", "Chat (weekly share)"),
+     "chat", "Chat (share of week)"),
     (("automation", "grokautomation", "product_grok_automation"),
-     "automations", "Automations (weekly share)"),
+     "automations", "Automations (share of week)"),
 )
 
 
@@ -1006,9 +1080,8 @@ def parse_grok_credits(payload: Any) -> Tuple[List[Dict[str, Any]], Dict[str, An
     if isinstance(period, dict):
         period_type = str(period.get("type") or period.get("period_type") or "")
         period_end = period.get("end")
-    period_end = period_end or first_present(
-        config, "billingPeriodEnd", "billing_period_end"
-    )
+    # Weekly reset is currentPeriod.end ONLY. billingPeriodEnd is the Apple
+    # / subscription renew (a different clock). Never promote it to weekly.
 
     if weekly_pct is None:
         raise CollectError(
@@ -1061,11 +1134,14 @@ def parse_grok_credits(payload: Any) -> Tuple[List[Dict[str, Any]], Dict[str, An
         "status": "active",
         "source": "grok.com usage / billing session",
     }
+    # Subscription renew is not the weekly reset.
     renew = as_iso(first_present(
-        config, "billingPeriodEnd", "billing_period_end"
+        config,
+        "subscriptionEnd", "subscription_end",
+        "billingPeriodEnd", "billing_period_end",
     ))
-    # Subscription renew is not the weekly reset; only keep it if it looks
-    # longer than a week past the weekly end (Apple/billing period).
+    if renew:
+        sub["next_renewal_at"] = renew
     return rows, sub
 
 
@@ -1183,7 +1259,7 @@ def parse_cursor_period_usage(payload: Any) -> Tuple[List[Dict[str, Any]], Dict[
     rows: List[Dict[str, Any]] = []
     cursor_models = limit_row(
         id="cursor_models",
-        label="Cursor Models (monthly · Grok + Composer)",
+        label="Cursor Models (Grok + Composer)",
         clock="monthly",
         used_percent=auto,
         resets_at=reset,
@@ -1191,7 +1267,7 @@ def parse_cursor_period_usage(payload: Any) -> Tuple[List[Dict[str, Any]], Dict[
     )
     other_models = limit_row(
         id="other_models",
-        label="Other Models (monthly)",
+        label="Other Models",
         clock="monthly",
         used_percent=other,
         resets_at=reset,
@@ -1283,19 +1359,41 @@ def collect_cursor(store: CookieStore, machine: str) -> Dict[str, Any]:
     if not period_rows:
         raise CollectError("cursor: " + "; ".join(errors) if errors else "no period usage")
 
+    # Grok Bot weekly is required on this card. HTTP failure or a missing
+    # percent is fail-closed (keep the previous JSON). An explicit
+    # hasNonZeroIncludedLimit=false is a successful "no Grok Bot pool".
     sand_row = None
+    sand_absent = False
+    sand_errors = []
     for url in (
         "https://cursor.com/api/dashboard/get-sand-usage-status",
         "https://api2.cursor.sh/aiserver.v1.DashboardService/GetSandUsageStatus",
     ):
         try:
-            sand_row = parse_cursor_sand(http_json(
+            payload = http_json(
                 url, store, method="POST", body=empty,
                 extra_headers=extras, origin=origin,
-            ))
-            break
+            )
+            inner = (
+                payload.get("usage")
+                if isinstance(payload, dict) and isinstance(payload.get("usage"), dict)
+                else payload
+            )
+            if isinstance(inner, dict) and inner.get("hasNonZeroIncludedLimit") is False:
+                sand_absent = True
+                sand_row = None
+                break
+            sand_row = parse_cursor_sand(payload)
+            if sand_row:
+                break
+            sand_errors.append("get-sand-usage-status: no usable percent")
         except CollectError as error:
-            LOG.info("cursor sand-usage skipped: %s", error)
+            sand_errors.append(str(error))
+    if not sand_absent and sand_row is None:
+        raise CollectError(
+            "cursor: Grok Bot weekly required — "
+            + ("; ".join(sand_errors) if sand_errors else "get-sand-usage-status failed")
+        )
     limits = list(period_rows)
     if sand_row:
         limits.append(sand_row)
